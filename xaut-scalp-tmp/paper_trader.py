@@ -1,0 +1,317 @@
+"""
+XAUTUSDT Liquidity Sweep Scalp -- 24/7 PAPER TRADING bot.
+
+Reads LIVE candles from Gate.io USDT-margined perpetual futures (public
+endpoint, no API key needed for market data). Simulates trades against a
+virtual balance -- NO REAL ORDERS ARE EVER PLACED. Safe to run alongside
+your other bots on the same VPS.
+
+Strategy (finalized 2026-12-02):
+  - Exec TF        : 5m
+  - Swing levels   : 15m, rolling 20-candle high/low
+  - Trend filter   : 1h Supertrend(10, 3) -- long only if bullish, short only if bearish
+  - Entry          : candle sweeps beyond swing level then closes back inside,
+                     with wick >= 50% of candle range, aligned with 1h trend
+  - Stop Loss      : beyond the sweep wick + 0.05% buffer
+  - Take Profit    : fixed 1.5R
+  - Max hold       : 9 x 5m candles (45 minutes), exits at market (candle close)
+  - Position       : one trade at a time, no overlap
+  - Paper balance  : starts at $100, risk 1% of current virtual balance per trade
+
+State (open position, balance, last-processed-candle) persists to state.json
+so a VPS reboot / service restart does NOT lose track of an open trade or
+double-count history.
+
+Run as a systemd service (see paper_trader.service) for 24/7 operation.
+
+Usage:
+    python3 paper_trader.py
+"""
+
+import json
+import os
+import time
+import csv
+from datetime import datetime, timezone
+
+import requests
+import pandas as pd
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+CONTRACT = "XAUT_USDT"
+BASE_URL = "https://api.gateio.ws/api/v4/futures/usdt/candlesticks"
+
+EXEC_INTERVAL = "5m"
+SWING_INTERVAL = "15m"
+TREND_INTERVAL = "1h"
+
+SWING_WINDOW = 20
+ST_PERIOD = 10
+ST_MULT = 3.0
+
+SL_BUFFER_PCT = 0.0005
+TP_R = 1.5
+MAX_HOLD_CANDLES = 9          # on the 5m exec TF -> 45 minutes
+
+STARTING_BALANCE = 100.0
+RISK_PCT = 0.01                # 1% of current virtual balance per trade
+
+POLL_SECONDS = 30              # how often to check for a newly closed candle
+
+STATE_FILE = "paper_state.json"
+TRADES_CSV = "paper_trades.csv"
+LOG_FILE = "paper_trader.log"
+
+# How many candles to pull each poll (small, we only need recent history)
+FETCH_LIMIT = {"5m": 60, "15m": 60, "1h": 60}
+
+
+# ---------------------------------------------------------------------------
+# Logging helper (prints to stdout AND appends to a log file -- systemd
+# journal captures stdout automatically, the file is a convenient backup)
+# ---------------------------------------------------------------------------
+
+def log(msg: str):
+    line = f"{datetime.now(timezone.utc).isoformat()}  {msg}"
+    print(line, flush=True)
+    with open(LOG_FILE, "a") as f:
+        f.write(line + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Data fetch
+# ---------------------------------------------------------------------------
+
+def fetch_candles(interval: str, limit: int) -> pd.DataFrame:
+    params = {"contract": CONTRACT, "interval": interval, "limit": limit}
+    r = requests.get(BASE_URL, params=params, timeout=15)
+    r.raise_for_status()
+    data = r.json()
+
+    rows = []
+    for c in data:
+        if isinstance(c, dict):
+            rows.append({
+                "time": int(c["t"]), "open": float(c["o"]), "high": float(c["h"]),
+                "low": float(c["l"]), "close": float(c["c"]), "volume": float(c.get("v", 0)),
+            })
+        else:
+            # list format fallback: [t, vol, c, h, l, o]
+            rows.append({
+                "time": int(c[0]), "volume": float(c[1]), "close": float(c[2]),
+                "high": float(c[3]), "low": float(c[4]), "open": float(c[5]),
+            })
+
+    df = pd.DataFrame(rows).drop_duplicates(subset="time").sort_values("time").reset_index(drop=True)
+    df["timestamp"] = pd.to_datetime(df["time"], unit="s", utc=True)
+    return df[["timestamp", "open", "high", "low", "close", "volume"]]
+
+
+# ---------------------------------------------------------------------------
+# Strategy logic (same math as the backtests)
+# ---------------------------------------------------------------------------
+
+def compute_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3.0) -> pd.DataFrame:
+    hl2 = (df["high"] + df["low"]) / 2
+    tr = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - df["close"].shift()).abs(),
+        (df["low"] - df["close"].shift()).abs(),
+    ], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1 / period, adjust=False).mean()
+
+    upperband = hl2 + multiplier * atr
+    lowerband = hl2 - multiplier * atr
+
+    trend = pd.Series(index=df.index, dtype=int)
+    final_upper = upperband.copy()
+    final_lower = lowerband.copy()
+
+    trend.iloc[0] = 1
+    for i in range(1, len(df)):
+        if df["close"].iloc[i] > final_upper.iloc[i - 1]:
+            trend.iloc[i] = 1
+        elif df["close"].iloc[i] < final_lower.iloc[i - 1]:
+            trend.iloc[i] = -1
+        else:
+            trend.iloc[i] = trend.iloc[i - 1]
+            if trend.iloc[i] == 1 and final_lower.iloc[i] < final_lower.iloc[i - 1]:
+                final_lower.iloc[i] = final_lower.iloc[i - 1]
+            if trend.iloc[i] == -1 and final_upper.iloc[i] > final_upper.iloc[i - 1]:
+                final_upper.iloc[i] = final_upper.iloc[i - 1]
+
+    df = df.copy()
+    df["supertrend_dir"] = trend
+    return df
+
+
+def swing_levels(df15: pd.DataFrame, window: int = 20) -> pd.DataFrame:
+    df15 = df15.copy()
+    df15["swing_high"] = df15["high"].rolling(window).max()
+    df15["swing_low"] = df15["low"].rolling(window).min()
+    return df15
+
+
+# ---------------------------------------------------------------------------
+# State persistence
+# ---------------------------------------------------------------------------
+
+def load_state():
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    return {
+        "balance": STARTING_BALANCE,
+        "position": None,          # dict when open, None when flat
+        "last_processed_candle": None,
+        "entry_idx_time": None,
+    }
+
+
+def save_state(state):
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=2, default=str)
+
+
+def append_trade_row(row: dict):
+    file_exists = os.path.exists(TRADES_CSV)
+    with open(TRADES_CSV, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(row.keys()))
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(row)
+
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+
+def main():
+    log("=== Paper trader starting ===")
+    state = load_state()
+    log(f"Loaded state: balance=${state['balance']:.2f}, "
+        f"position={'OPEN' if state['position'] else 'FLAT'}")
+
+    while True:
+        try:
+            df5 = fetch_candles(EXEC_INTERVAL, FETCH_LIMIT["5m"])
+            df15 = fetch_candles(SWING_INTERVAL, FETCH_LIMIT["15m"])
+            df1h = fetch_candles(TREND_INTERVAL, FETCH_LIMIT["1h"])
+
+            if len(df5) < 2:
+                time.sleep(POLL_SECONDS)
+                continue
+
+            # Only act on the latest FULLY CLOSED 5m candle (the second-to-last
+            # row; the last row from the API may still be forming).
+            closed = df5.iloc[-2]
+            closed_ts = str(closed["timestamp"])
+
+            if state["last_processed_candle"] == closed_ts:
+                time.sleep(POLL_SECONDS)
+                continue  # already handled this candle
+
+            df1h = compute_supertrend(df1h, ST_PERIOD, ST_MULT)
+            df15 = swing_levels(df15, SWING_WINDOW)
+
+            # --- Manage an open position first ---
+            if state["position"] is not None:
+                pos = state["position"]
+                exit_price = None
+                exit_reason = None
+
+                if pos["side"] == "long":
+                    if closed["low"] <= pos["sl"]:
+                        exit_price, exit_reason = pos["sl"], "SL"
+                    elif closed["high"] >= pos["tp"]:
+                        exit_price, exit_reason = pos["tp"], "TP"
+                else:
+                    if closed["high"] >= pos["sl"]:
+                        exit_price, exit_reason = pos["sl"], "SL"
+                    elif closed["low"] <= pos["tp"]:
+                        exit_price, exit_reason = pos["tp"], "TP"
+
+                pos["candles_held"] += 1
+                if exit_price is None and pos["candles_held"] >= MAX_HOLD_CANDLES:
+                    exit_price, exit_reason = closed["close"], "TIMEOUT"
+
+                if exit_price is not None:
+                    risk = abs(pos["entry"] - pos["sl"])
+                    if pos["side"] == "long":
+                        pnl_r = (exit_price - pos["entry"]) / risk if risk > 0 else 0
+                    else:
+                        pnl_r = (pos["entry"] - exit_price) / risk if risk > 0 else 0
+                    pnl_usd = pos["risk_usd"] * pnl_r
+
+                    state["balance"] += pnl_usd
+                    log(f"EXIT {pos['side'].upper()} @ {exit_price:.4f} ({exit_reason}) "
+                        f"| PnL: {pnl_r:+.2f}R (${pnl_usd:+.2f}) | Balance: ${state['balance']:.2f}")
+
+                    append_trade_row({
+                        "entry_time": pos["entry_time"], "exit_time": closed_ts,
+                        "side": pos["side"], "entry": pos["entry"], "sl": pos["sl"],
+                        "tp": pos["tp"], "exit": exit_price, "exit_reason": exit_reason,
+                        "pnl_r": round(pnl_r, 4), "pnl_usd": round(pnl_usd, 4),
+                        "balance_after": round(state["balance"], 4),
+                    })
+                    state["position"] = None
+                else:
+                    state["position"] = pos  # just update candles_held
+
+            # --- Look for a new entry (only if flat) ---
+            if state["position"] is None:
+                idx15 = df15["timestamp"].searchsorted(closed["timestamp"], side="right") - 1
+                idx1h = df1h["timestamp"].searchsorted(closed["timestamp"], side="right") - 1
+
+                if idx15 >= 0 and idx1h >= 0:
+                    swing_high = df15["swing_high"].iloc[idx15]
+                    swing_low = df15["swing_low"].iloc[idx15]
+                    trend = df1h["supertrend_dir"].iloc[idx1h]
+                    candle_range = closed["high"] - closed["low"]
+
+                    if pd.notna(swing_high) and pd.notna(swing_low) and candle_range > 0:
+                        side = None
+                        entry = sl = tp = None
+
+                        if trend == 1 and closed["low"] < swing_low:
+                            wick = closed["close"] - closed["low"]
+                            if closed["close"] > swing_low and (wick / candle_range) >= 0.5:
+                                side = "long"
+                                entry = closed["close"]
+                                sl = closed["low"] * (1 - SL_BUFFER_PCT)
+                                risk = entry - sl
+                                tp = entry + TP_R * risk
+
+                        elif trend == -1 and closed["high"] > swing_high:
+                            wick = closed["high"] - closed["close"]
+                            if closed["close"] < swing_high and (wick / candle_range) >= 0.5:
+                                side = "short"
+                                entry = closed["close"]
+                                sl = closed["high"] * (1 + SL_BUFFER_PCT)
+                                risk = sl - entry
+                                tp = entry - TP_R * risk
+
+                        if side is not None:
+                            risk_usd = state["balance"] * RISK_PCT
+                            state["position"] = {
+                                "side": side, "entry": entry, "sl": sl, "tp": tp,
+                                "entry_time": closed_ts, "candles_held": 0,
+                                "risk_usd": risk_usd,
+                            }
+                            log(f"ENTRY {side.upper()} @ {entry:.4f} | SL: {sl:.4f} | TP: {tp:.4f} "
+                                f"| Risk: ${risk_usd:.2f} | Balance: ${state['balance']:.2f}")
+
+            state["last_processed_candle"] = closed_ts
+            save_state(state)
+
+        except Exception as e:
+            log(f"ERROR in main loop: {e}")
+
+        time.sleep(POLL_SECONDS)
+
+
+if __name__ == "__main__":
+    main()

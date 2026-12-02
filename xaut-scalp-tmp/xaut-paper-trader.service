@@ -1,0 +1,15 @@
+[Unit]
+Description=XAUTUSDT Liquidity Sweep Scalp - Paper Trading Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/xaut-scalp
+ExecStart=/root/xaut-scalp/venv/bin/python3 /root/xaut-scalp/paper_trader.py
+Restart=always
+RestartSec=10
+User=root
+
+[Install]
+WantedBy=multi-user.target
