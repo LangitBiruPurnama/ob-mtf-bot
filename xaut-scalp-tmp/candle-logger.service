@@ -1,0 +1,15 @@
+[Unit]
+Description=XAUTUSDT Candle Logger - builds our own 1m/5m/15m/1h historical archive
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/xaut-scalp
+ExecStart=/root/xaut-scalp/venv/bin/python3 /root/xaut-scalp/candle_logger.py
+Restart=always
+RestartSec=10
+User=root
+
+[Install]
+WantedBy=multi-user.target
