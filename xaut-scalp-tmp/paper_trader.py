@@ -48,9 +48,13 @@ EXEC_INTERVAL = "5m"
 SWING_INTERVAL = "15m"
 TREND_INTERVAL = "1h"
 
-SWING_WINDOW = 20
+SWING_WINDOW = 12             # loosened from 20 (2026-12-05): tighter/fresher
+                               # swing levels -> sweeps happen more often
 ST_PERIOD = 10
 ST_MULT = 3.0
+
+WICK_RATIO_MIN = 0.35          # loosened from 0.5 (2026-12-05): less strict
+                               # rejection-wick requirement -> more entries qualify
 
 SL_BUFFER_PCT = 0.0005
 TP_R = 1.5
@@ -278,7 +282,7 @@ def main():
 
                         if trend == 1 and closed["low"] < swing_low:
                             wick = closed["close"] - closed["low"]
-                            if closed["close"] > swing_low and (wick / candle_range) >= 0.5:
+                            if closed["close"] > swing_low and (wick / candle_range) >= WICK_RATIO_MIN:
                                 side = "long"
                                 entry = closed["close"]
                                 sl = closed["low"] * (1 - SL_BUFFER_PCT)
@@ -287,7 +291,7 @@ def main():
 
                         elif trend == -1 and closed["high"] > swing_high:
                             wick = closed["high"] - closed["close"]
-                            if closed["close"] < swing_high and (wick / candle_range) >= 0.5:
+                            if closed["close"] < swing_high and (wick / candle_range) >= WICK_RATIO_MIN:
                                 side = "short"
                                 entry = closed["close"]
                                 sl = closed["high"] * (1 + SL_BUFFER_PCT)
