@@ -270,15 +270,32 @@ def main():
                 idx15 = df15["timestamp"].searchsorted(closed["timestamp"], side="right") - 1
                 idx1h = df1h["timestamp"].searchsorted(closed["timestamp"], side="right") - 1
 
-                if idx15 >= 0 and idx1h >= 0:
+                if idx15 < 0 or idx1h < 0:
+                    log(f"DEBUG {closed_ts} skipped: idx15={idx15} idx1h={idx1h} "
+                        f"(timestamp lookup failed -- check timeframe alignment)")
+                else:
                     swing_high = df15["swing_high"].iloc[idx15]
                     swing_low = df15["swing_low"].iloc[idx15]
                     trend = df1h["supertrend_dir"].iloc[idx1h]
                     candle_range = closed["high"] - closed["low"]
 
-                    if pd.notna(swing_high) and pd.notna(swing_low) and candle_range > 0:
+                    if not (pd.notna(swing_high) and pd.notna(swing_low) and candle_range > 0):
+                        log(f"DEBUG {closed_ts} skipped: swing_high={swing_high} "
+                            f"swing_low={swing_low} candle_range={candle_range:.4f} (NaN or zero range)")
+                    else:
                         side = None
                         entry = sl = tp = None
+
+                        swept_low = closed["low"] < swing_low
+                        swept_high = closed["high"] > swing_high
+                        wick_long = (closed["close"] - closed["low"]) / candle_range if candle_range > 0 else 0
+                        wick_short = (closed["high"] - closed["close"]) / candle_range if candle_range > 0 else 0
+
+                        log(f"DEBUG {closed_ts} close={closed['close']:.3f} trend={trend} "
+                            f"swing_low={swing_low:.3f} swing_high={swing_high:.3f} "
+                            f"swept_low={swept_low} swept_high={swept_high} "
+                            f"wick_long={wick_long:.2f} wick_short={wick_short:.2f} "
+                            f"(need >= {WICK_RATIO_MIN})")
 
                         if trend == 1 and closed["low"] < swing_low:
                             wick = closed["close"] - closed["low"]
