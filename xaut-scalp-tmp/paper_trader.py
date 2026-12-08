@@ -48,8 +48,12 @@ EXEC_INTERVAL = "5m"
 SWING_INTERVAL = "15m"
 TREND_INTERVAL = "1h"
 
-SWING_WINDOW = 12             # loosened from 20 (2026-12-05): tighter/fresher
-                               # swing levels -> sweeps happen more often
+SWING_WINDOW = 6              # loosened from 12 (2026-12-08): diagnostics showed
+                               # swing_high/low go stale during a sustained trend
+                               # (price moves away and never re-tests the old
+                               # 12-candle extreme) -> sweep condition almost
+                               # never fires. A tighter 6-candle (~1.5h) window
+                               # keeps the level close to current price action.
 ST_PERIOD = 10
 ST_MULT = 3.0
 
