@@ -158,8 +158,17 @@ def compute_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3
 
 def swing_levels(df15: pd.DataFrame, window: int = 20) -> pd.DataFrame:
     df15 = df15.copy()
-    df15["swing_high"] = df15["high"].rolling(window).max()
-    df15["swing_low"] = df15["low"].rolling(window).min()
+    # IMPORTANT (fixed 2026-12-09): rolling(window).max()/.min() without a
+    # shift includes the CURRENT bar itself in the window, which makes the
+    # "swing_high"/"swing_low" level partly built from the very candle being
+    # tested against it -- a candle can then almost never close beyond a
+    # level that already contains its own extreme. A real liquidity level is
+    # PRIOR structure: shift(1) excludes the current (still-open-at-eval-time)
+    # bar, so the level reflects only what came before it, and a later candle
+    # can genuinely "sweep" beyond it. This was the root cause of zero
+    # entries for the first full week of paper trading.
+    df15["swing_high"] = df15["high"].rolling(window).max().shift(1)
+    df15["swing_low"] = df15["low"].rolling(window).min().shift(1)
     return df15
 
 
