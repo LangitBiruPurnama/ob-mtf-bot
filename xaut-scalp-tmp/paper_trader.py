@@ -1,10 +1,20 @@
 """
-XAUTUSDT Liquidity Sweep Scalp -- 24/7 PAPER TRADING bot.
+XAUUSD (Gate.io CFD/TradFi "metals" product) Liquidity Sweep Scalp -- 24/7
+PAPER TRADING bot.
 
-Reads LIVE candles from Gate.io USDT-margined perpetual futures (public
-endpoint, no API key needed for market data). Simulates trades against a
-virtual balance -- NO REAL ORDERS ARE EVER PLACED. Safe to run alongside
-your other bots on the same VPS.
+MIGRATED 2026-12-09: previously read XAUT_USDT perpetual futures candles.
+Now reads LIVE candles from Gate.io's TradFi/CFD public endpoint
+(GET /tradfi/symbols/XAUUSD/klines, no API key needed for market data),
+since XAUUSD is the reference most traders actually use for gold, unlike
+the XAUT token. Simulates trades against a virtual balance -- NO REAL
+ORDERS ARE EVER PLACED. Safe to run alongside your other bots on the VPS.
+
+IMPORTANT: the TradFi klines endpoint only offers kline_type in
+{1m, 15m, 1h, 4h, 1d, 7d, 30d} -- there is no native 5m. The 5m exec
+timeframe is built locally by resampling the fetched 1m candles
+(see build_5m_from_1m()). 15m and 1h are fetched natively since the API
+supports them directly. The strategy's same-state file (balance/position)
+carries over unchanged -- this is a data-source swap, not a strategy reset.
 
 Strategy (finalized 2026-12-02):
   - Exec TF        : 5m
@@ -41,8 +51,8 @@ import pandas as pd
 # Config
 # ---------------------------------------------------------------------------
 
-CONTRACT = "XAUT_USDT"
-BASE_URL = "https://api.gateio.ws/api/v4/futures/usdt/candlesticks"
+SYMBOL = "XAUUSD"
+TRADFI_KLINES_URL = f"https://api.gateio.ws/api/v4/tradfi/symbols/{SYMBOL}/klines"
 
 EXEC_INTERVAL = "5m"
 SWING_INTERVAL = "15m"
@@ -73,8 +83,11 @@ STATE_FILE = "paper_state.json"
 TRADES_CSV = "paper_trades.csv"
 LOG_FILE = "paper_trader.log"
 
-# How many candles to pull each poll (small, we only need recent history)
-FETCH_LIMIT = {"5m": 60, "15m": 60, "1h": 60}
+# How many candles to pull each poll (small, we only need recent history).
+# "1m" is fetched at high volume because the 5m exec TF is built locally by
+# resampling it (400 x 1m bars -> ~80 x 5m bars, comfortably above the 60
+# we used to pull directly from the old futures 5m endpoint).
+FETCH_LIMIT = {"1m": 400, "15m": 60, "1h": 60}
 
 
 # ---------------------------------------------------------------------------
@@ -93,29 +106,49 @@ def log(msg: str):
 # Data fetch
 # ---------------------------------------------------------------------------
 
-def fetch_candles(interval: str, limit: int) -> pd.DataFrame:
-    params = {"contract": CONTRACT, "interval": interval, "limit": limit}
-    r = requests.get(BASE_URL, params=params, timeout=15)
-    r.raise_for_status()
-    data = r.json()
+def fetch_tradfi_klines(kline_type: str, limit: int) -> pd.DataFrame:
+    """Fetch candles from Gate.io's TradFi/CFD public klines endpoint.
 
-    rows = []
-    for c in data:
-        if isinstance(c, dict):
-            rows.append({
-                "time": int(c["t"]), "open": float(c["o"]), "high": float(c["h"]),
-                "low": float(c["l"]), "close": float(c["c"]), "volume": float(c.get("v", 0)),
-            })
-        else:
-            # list format fallback: [t, vol, c, h, l, o]
-            rows.append({
-                "time": int(c[0]), "volume": float(c[1]), "close": float(c[2]),
-                "high": float(c[3]), "low": float(c[4]), "open": float(c[5]),
-            })
+    Response shape: {"data": {"list": [{"o","h","l","c","t"}, ...]},
+    "label": "", "timestamp": ...}. A non-empty "label" means an error
+    (e.g. "INVALID_ARGUMENT") -- raise so the caller's try/except logs it
+    and retries next poll, same as an HTTP error would.
+    """
+    params = {"kline_type": kline_type, "limit": limit}
+    r = requests.get(TRADFI_KLINES_URL, params=params, timeout=15)
+    r.raise_for_status()
+    payload = r.json()
+
+    if payload.get("label"):
+        raise RuntimeError(f"TradFi klines error: {payload.get('label')} - {payload.get('message')}")
+
+    items = (payload.get("data") or {}).get("list") or []
+    rows = [{
+        "time": int(c["t"]), "open": float(c["o"]), "high": float(c["h"]),
+        "low": float(c["l"]), "close": float(c["c"]), "volume": 0.0,  # TradFi klines carry no volume field
+    } for c in items]
 
     df = pd.DataFrame(rows).drop_duplicates(subset="time").sort_values("time").reset_index(drop=True)
     df["timestamp"] = pd.to_datetime(df["time"], unit="s", utc=True)
     return df[["timestamp", "open", "high", "low", "close", "volume"]]
+
+
+def build_5m_from_1m(df1m: pd.DataFrame) -> pd.DataFrame:
+    """The TradFi klines endpoint has no native 5m, so build it by
+    resampling 1m candles into 5-minute buckets aligned to the hour
+    (:00/:05/:10/...). The final bucket may still be forming -- main()'s
+    existing "closed = df5.iloc[-2]" logic already treats the last row as
+    not-yet-closed, so no special handling is needed here."""
+    if df1m.empty:
+        return df1m
+    df = df1m.set_index("timestamp").sort_index()
+    df5 = (
+        df.resample("5min", label="left", closed="left")
+        .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+        .dropna(subset=["open"])
+        .reset_index()
+    )
+    return df5[["timestamp", "open", "high", "low", "close", "volume"]]
 
 
 # ---------------------------------------------------------------------------
@@ -214,9 +247,10 @@ def main():
 
     while True:
         try:
-            df5 = fetch_candles(EXEC_INTERVAL, FETCH_LIMIT["5m"])
-            df15 = fetch_candles(SWING_INTERVAL, FETCH_LIMIT["15m"])
-            df1h = fetch_candles(TREND_INTERVAL, FETCH_LIMIT["1h"])
+            df1m = fetch_tradfi_klines("1m", FETCH_LIMIT["1m"])
+            df5 = build_5m_from_1m(df1m)
+            df15 = fetch_tradfi_klines("15m", FETCH_LIMIT["15m"])
+            df1h = fetch_tradfi_klines("1h", FETCH_LIMIT["1h"])
 
             if len(df5) < 2:
                 time.sleep(POLL_SECONDS)
